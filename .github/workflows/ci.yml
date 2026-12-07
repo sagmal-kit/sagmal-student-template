@@ -1,0 +1,93 @@
+# The CI of your SAGMAL repository. It runs in the course image, which has
+# the compiler, CMake, Ninja and Kokkos. CMake gets the framework from
+# GitHub. The job has three checks:
+#
+# 1. The code in src/ includes no header of a forbidden library function.
+# 2. The code builds with the sanitizers address and undefined.
+# 3. The runner checks K1 (spmv) and K2 (spgemm) on the small cases, in the
+#    forms seq and kokkos.
+#
+# The job fails while a check of K1 or K2 fails. This is correct: the job
+# passes when your kernels are done. CI has no GPU, so it builds no GPU form.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Headers, sanitizers, small cases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    container:
+      image: ghcr.io/mkirilin/sagmal-course:0.1.0
+      # The checkout writes into the work folder of the runner, so the job
+      # runs as root. The command setarch below needs seccomp=unconfined.
+      options: --user root --security-opt seccomp=unconfined
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A student must not use a library function that does the work of K1,
+      # K2 or of the own graph algorithm. This step looks for the headers of
+      # these functions of Kokkos Kernels 5.2.2. KokkosSparse.hpp includes
+      # the headers of spmv and spgemm, so it is also forbidden.
+      - name: Check for forbidden headers
+        shell: bash
+        run: |
+          pattern='^[[:space:]]*#[[:space:]]*include[[:space:]]*[<"]([^">]*/)?'
+          pattern+='(KokkosSparse\.hpp'
+          pattern+='|KokkosSparse_(b?spgemm|spmv|gauss_seidel|cluster_gauss_seidel|twostage_gauss_seidel|sptrsv|trsv|gmres)[A-Za-z0-9_]*\.hpp'
+          pattern+='|KokkosGraph_(MIS2|Coarsen|ExplicitCoarsening|Triangle)[A-Za-z0-9_]*\.hpp'
+          pattern+='|KokkosBatched_(Spmv|CG|GMRES|Krylov)[A-Za-z0-9_]*\.hpp)[">]'
+          status=0
+          grep -rnE "$pattern" src/ || status=$?
+          if [ "$status" -eq 0 ]; then
+            echo "::error::The lines above include a header of a forbidden library function."
+            echo "[FAIL] src/ includes a header of a forbidden library function (lines above)."
+            echo "[FAIL] Do not use a library function that does the work of K1, K2 or of your graph algorithm."
+            echo "[FAIL] Instead of KokkosSparse.hpp, include only the headers that you need, for example KokkosSparse_CrsMatrix.hpp."
+            exit 1
+          fi
+          if [ "$status" -gt 1 ]; then
+            echo "[FAIL] grep could not read src/ (exit code $status)."
+            exit 1
+          fi
+          echo "[OK] src/ includes no header of a forbidden library function."
+
+      - name: Configure with sanitizers
+        run: cmake --preset host-sanitize
+
+      - name: Build with sanitizers
+        run: cmake --build --preset host-sanitize -j 4
+
+      # The address sanitizer of GCC 12 in the course image can stop a
+      # program at random when the kernel randomizes the mmap addresses with
+      # more than 28 bits. setarch -R turns the address randomization off.
+      # The [FAIL] lines show in the log. The CSV rows go into the folder
+      # results/, one file for each part and form, because the two parts
+      # have different columns.
+      - name: Check K1 and K2 on the small cases
+        shell: bash
+        env:
+          UBSAN_OPTIONS: print_stacktrace=1
+        run: |
+          mkdir -p results
+          status=0
+          for part in spmv spgemm; do
+            for mode in seq kokkos; do
+              setarch "$(uname -m)" -R build/host-sanitize/runner --part "$part" --mode "$mode" \
+                --repetitions 1 --csv "results/$part-$mode.csv" || status=1
+            done
+          done
+          exit "$status"

@@ -1,0 +1,8 @@
+# The build folders of the presets.
+build/
+
+# The result folders of the runner (option --result-dir).
+results*/
+
+# The CSV files of the runner (option --csv) in the root folder.
+/*.csv
